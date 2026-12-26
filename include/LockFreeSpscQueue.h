@@ -152,7 +152,7 @@ public:
         [[nodiscard]] std::span<T> get_block2() const
         {
             return m_owner_queue && block_size2 > 0
-                ? m_owner_queue->m_buffer.subspan(start_index2, block_size2)
+                ? m_owner_queue->m_buffer.subspan(0, block_size2)
                 : std::span<T>{};
         }
 
@@ -163,7 +163,7 @@ public:
         ~WriteScope() noexcept
         {
             if (m_owner_queue != nullptr) {
-                m_owner_queue->commit_write(get_items_written());
+                m_owner_queue->commit_write_pos(m_commit_pos);
                 m_owner_queue = nullptr;
             }
         }
@@ -174,7 +174,7 @@ public:
 
         WriteScope(WriteScope&& other) noexcept
             : start_index1(other.start_index1), block_size1(other.block_size1)
-            , start_index2(other.start_index2), block_size2(other.block_size2)
+            , block_size2(other.block_size2), m_commit_pos(other.m_commit_pos)
             , m_owner_queue(other.m_owner_queue)
         { other.m_owner_queue = nullptr; }
 
@@ -184,16 +184,16 @@ public:
 
     private:
         friend class LockFreeSpscQueue;
-        WriteScope(size_t s1, size_t b1, size_t s2, size_t b2, LockFreeSpscQueue* owner)
+        WriteScope(size_t s1, size_t b1, size_t b2, size_t commit_pos, LockFreeSpscQueue* owner)
             : start_index1(s1), block_size1(b1)
-            , start_index2(s2), block_size2(b2)
+            , block_size2(b2), m_commit_pos(commit_pos)
             , m_owner_queue(owner) {}
 
         // Private members used to construct the spans on demand.
         const size_t start_index1 = 0;
         const size_t block_size1  = 0;
-        const size_t start_index2 = 0;
         const size_t block_size2  = 0;
+        const size_t m_commit_pos = 0;
         LockFreeSpscQueue* m_owner_queue = nullptr;
     };
 
@@ -314,13 +314,13 @@ public:
         /** @brief Returns a mutable span to the second contiguous block. Enables moving. */
         [[nodiscard]] std::span<T> get_block2() {
             return m_owner_queue && block_size2 > 0
-                ? m_owner_queue->m_buffer.subspan(start_index2, block_size2)
+                ? m_owner_queue->m_buffer.subspan(0, block_size2)
                 : std::span<T>{};
         }
         /** @brief Returns a read-only span to the second contiguous block. */
         [[nodiscard]] std::span<const T> get_block2() const {
             return m_owner_queue && block_size2 > 0
-                ? m_owner_queue->m_buffer.subspan(start_index2, block_size2)
+                ? m_owner_queue->m_buffer.subspan(0, block_size2)
                 : std::span<const T>{};
         }
 
@@ -331,7 +331,7 @@ public:
         ~ReadScope() noexcept
         {
             if (m_owner_queue != nullptr) {
-                m_owner_queue->commit_read(get_items_read());
+                m_owner_queue->commit_read_pos(m_commit_pos);
                 m_owner_queue = nullptr;
             }
         }
@@ -342,7 +342,7 @@ public:
 
         ReadScope(ReadScope&& other) noexcept
             : start_index1(other.start_index1), block_size1(other.block_size1)
-            , start_index2(other.start_index2), block_size2(other.block_size2)
+            , block_size2(other.block_size2), m_commit_pos(other.m_commit_pos)
             , m_owner_queue(other.m_owner_queue)
         { other.m_owner_queue = nullptr; }
 
@@ -352,14 +352,14 @@ public:
 
     private:
         friend class LockFreeSpscQueue;
-        ReadScope(size_t s1, size_t b1, size_t s2, size_t b2, LockFreeSpscQueue* owner)
+        ReadScope(size_t s1, size_t b1, size_t b2, size_t commit_pos, LockFreeSpscQueue* owner)
             : start_index1(s1), block_size1(b1)
-            , start_index2(s2), block_size2(b2)
+            , block_size2(b2), m_commit_pos(commit_pos)
             , m_owner_queue(owner) {}
         const size_t start_index1 = 0;
         const size_t block_size1  = 0;
-        const size_t start_index2 = 0;
         const size_t block_size2  = 0;
+        const size_t m_commit_pos = 0;
         LockFreeSpscQueue* m_owner_queue = nullptr;
     };
 
@@ -383,28 +383,28 @@ public:
          */
         bool try_push(const T& item)
         {
-            if (m_items_pushed_count >= m_total_reserved_size) {
+            T* slot = acquire_slot();
+            if (slot == nullptr) [[unlikely]] {
                 return false;
             }
 
             // Construct a new object in its place by copying.
-            *get_next_slot() = item;
-
-            m_items_pushed_count++;
+            *slot = item;
+            ++m_cur;
             return true;
         }
 
         // Overload for movable types
         bool try_push(T&& item)
         {
-            if (m_items_pushed_count >= m_total_reserved_size) {
+            T* slot = acquire_slot();
+            if (slot == nullptr) [[unlikely]] {
                 return false;
             }
 
             // Construct a new object in its place by moving.
-            *get_next_slot() = std::move(item);
-
-            m_items_pushed_count++;
+            *slot = std::move(item);
+            ++m_cur;
             return true;
         }
 
@@ -421,11 +421,10 @@ public:
         bool try_emplace(Args&&... args)
             noexcept(std::is_nothrow_constructible_v<T, Args...>)
         {
-            if (m_items_pushed_count >= m_total_reserved_size) {
+            T* slot_ptr = acquire_slot();
+            if (slot_ptr == nullptr) [[unlikely]] {
                 return false;
             }
-
-            T* slot_ptr = get_next_slot();
 
             // First, destroy the (potentially moved-from) object in the slot.
             if constexpr (!std::is_trivially_destructible_v<T>) {
@@ -434,20 +433,23 @@ public:
 
             // Construct the object directly in the queue's memory buffer.
             std::construct_at(slot_ptr, std::forward<Args>(args)...);
-
-            m_items_pushed_count++;
+            ++m_cur;
             return true;
         }
 
         /** @brief Returns the total number of items this transaction can hold. */
         [[nodiscard]] size_t capacity() const { return m_total_reserved_size; }
         /** @brief Returns how many items have been pushed so far. */
-        [[nodiscard]] size_t items_pushed() const { return m_items_pushed_count; }
+        [[nodiscard]] size_t items_pushed() const
+        {
+            return m_total_reserved_size
+                - static_cast<size_t>((m_end - m_cur) + (m_block2_end - m_block2_begin));
+        }
 
         ~WriteTransaction()
         {
             if (m_owner_queue != nullptr) {
-                m_owner_queue->commit_write(m_items_pushed_count);
+                m_owner_queue->commit_write_pos(m_start_write_pos + items_pushed());
                 m_owner_queue = nullptr;
             }
         }
@@ -456,33 +458,49 @@ public:
         WriteTransaction& operator=(const WriteTransaction&) = delete;
         WriteTransaction(WriteTransaction&& other) noexcept
             : m_owner_queue(other.m_owner_queue)
-            , m_block1(other.m_block1), m_block2(other.m_block2)
+            , m_cur(other.m_cur), m_end(other.m_end)
+            , m_block2_begin(other.m_block2_begin), m_block2_end(other.m_block2_end)
             , m_total_reserved_size(other.m_total_reserved_size)
-            , m_items_pushed_count(other.m_items_pushed_count)
+            , m_start_write_pos(other.m_start_write_pos)
         {
             other.m_owner_queue = nullptr;
-            other.m_items_pushed_count = 0;
+            other.m_cur = nullptr;
+            other.m_end = nullptr;
+            other.m_block2_begin = nullptr;
+            other.m_block2_end = nullptr;
+            other.m_total_reserved_size = 0;
         }
         WriteTransaction& operator=(WriteTransaction&&) = delete;
 
     private:
         friend class LockFreeSpscQueue;
-        WriteTransaction(LockFreeSpscQueue* owner, std::span<T> b1, std::span<T> b2)
+        WriteTransaction(LockFreeSpscQueue* owner, std::span<T> b1, std::span<T> b2,
+                         size_t start_write_pos)
             : m_owner_queue(owner)
-            , m_block1(b1), m_block2(b2)
-            , m_total_reserved_size(b1.size() + b2.size()) {}
+            , m_cur(b1.data()), m_end(b1.data() + b1.size())
+            , m_block2_begin(b2.data()), m_block2_end(b2.data() + b2.size())
+            , m_total_reserved_size(b1.size() + b2.size())
+            , m_start_write_pos(start_write_pos) {}
 
-        T* get_next_slot() {
-            return (m_items_pushed_count < m_block1.size())
-                ? &m_block1[m_items_pushed_count]
-                : &m_block2[m_items_pushed_count - m_block1.size()];
+        T* acquire_slot() noexcept {
+            if (m_cur == m_end) [[unlikely]] {
+                if (m_block2_begin == m_block2_end) {
+                    return nullptr;
+                }
+                m_cur = m_block2_begin;
+                m_end = m_block2_end;
+                m_block2_begin = m_block2_end;
+            }
+            return m_cur;
         }
 
         LockFreeSpscQueue* m_owner_queue = nullptr;
-        std::span<T> m_block1;
-        std::span<T> m_block2;
+        T* m_cur = nullptr;
+        T* m_end = nullptr;
+        T* m_block2_begin = nullptr;
+        T* m_block2_end = nullptr;
         size_t m_total_reserved_size = 0;
-        size_t m_items_pushed_count  = 0;
+        size_t m_start_write_pos = 0;
     };
 
     // --- Public API ---
@@ -526,13 +544,14 @@ public:
      */
     [[nodiscard]] WriteScope prepare_write(size_t num_items_to_write)
     {
-        auto [start_index, block_size1, start_index2, block_size2]
-                                                    = get_write_reservation(num_items_to_write);
-        if (block_size1 + block_size2 == 0) {
+        const auto res = get_write_reservation(num_items_to_write);
+        const size_t items_reserved = res.block_size1 + res.block_size2;
+        if (items_reserved == 0) [[unlikely]] {
             return { 0, 0, 0, 0, nullptr };
         }
 
-        return { start_index, block_size1, start_index2, block_size2, this };
+        return { res.start_index1, res.block_size1, res.block_size2,
+                 res.start_pos + items_reserved, this };
     }
 
     /**
@@ -565,13 +584,13 @@ public:
         }
 
         const size_t items_to_read = std::min(num_items_to_read, available_items);
-        if (items_to_read == 0) { return {0, 0, 0, 0, nullptr}; }
+        if (items_to_read == 0) [[unlikely]] { return {0, 0, 0, 0, nullptr}; }
 
         const size_t start_index  = current_read_pos & m_capacity_mask;
         const size_t items_to_end = m_capacity - start_index;
         const size_t block_size1  = std::min(items_to_read, items_to_end);
         const size_t block_size2  = items_to_read - block_size1;
-        return {start_index, block_size1, 0, block_size2, this};
+        return {start_index, block_size1, block_size2, current_read_pos + items_to_read, this};
     }
 
     /**
@@ -582,20 +601,19 @@ public:
      */
     [[nodiscard]] std::optional<WriteTransaction> try_start_write(size_t num_items)
     {
-        auto [start_index, block_size1, start_index2, block_size2]
-                                                            = get_write_reservation(num_items);
+        const auto res = get_write_reservation(num_items);
 
-        const size_t items_reserved = block_size1 + block_size2;
-        if (items_reserved == 0) {
+        const size_t items_reserved = res.block_size1 + res.block_size2;
+        if (items_reserved == 0) [[unlikely]] {
             return std::nullopt;
         }
 
-        auto block1 = m_buffer.subspan(start_index, block_size1);
-        auto block2 = (block_size2 > 0)
-                    ? m_buffer.subspan(start_index2, block_size2)
+        auto block1 = m_buffer.subspan(res.start_index1, res.block_size1);
+        auto block2 = (res.block_size2 > 0)
+                    ? m_buffer.subspan(0, res.block_size2)
                     : std::span<T>{};
 
-        return WriteTransaction(this, block1, block2);
+        return WriteTransaction(this, block1, block2, res.start_pos);
     }
 
     /** @brief Returns the total capacity of the queue (the size of the buffer). */
@@ -696,7 +714,14 @@ private:
      * @return A tuple containing {start_index1, block_size1, start_index2, block_size2}.
      *         If no space is available, all values in the tuple will be zero.
      */
-    [[nodiscard]] std::tuple<size_t, size_t, size_t, size_t>
+    struct Reservation {
+        size_t start_index1;
+        size_t block_size1;
+        size_t block_size2;
+        size_t start_pos;
+    };
+
+    [[nodiscard]] Reservation
                                         get_write_reservation(size_t num_items_to_write) noexcept
     {
         // "Fast path" calculation using the producer's local cache of the read
@@ -723,49 +748,34 @@ private:
 
         const size_t items_to_reserve = std::min(num_items_to_write, available_space);
 
-        if (items_to_reserve == 0) {
-            return { 0, 0, 0, 0 };
+        if (items_to_reserve == 0) [[unlikely]] {
+            return { 0, 0, 0, current_write_pos };
         }
 
         const size_t start_index  = current_write_pos & m_capacity_mask;
         const size_t space_to_end = m_capacity - start_index;
         const size_t block_size1  = std::min(items_to_reserve, space_to_end);
         const size_t block_size2  = items_to_reserve - block_size1;
-        return { start_index, block_size1, 0, block_size2 };
+        return { start_index, block_size1, block_size2, current_write_pos };
     }
 
-    void commit_write(size_t num_items_written) noexcept
+    void commit_write_pos(size_t new_write_pos) noexcept
     {
-        // This function uses a load-then-store sequence, which is a deliberate
-        // performance optimization. It is only safe because this is a single-producer
-        // queue, meaning this is the ONLY thread that will ever write to `write_pos`.
-        //
-        // The alternative, more general-purpose atomic operation would be:
-        //   write_pos.fetch_add(num_items_written, std::memory_order_release);
-        //
-        // However, `fetch_add` is a Read-Modify-Write (RMW) operation, which is
-        // significantly more expensive than a simple store on most architectures.
-        // We avoid the RMW operation by leveraging the SPSC guarantee.
-        m_producer_data.write_pos.store(
-                m_producer_data.write_pos.load(std::memory_order_relaxed) + num_items_written,
-                std::memory_order_release);
+        m_producer_data.write_pos.store(new_write_pos, std::memory_order_release);
     }
 
-    void commit_read(size_t num_items_read) noexcept
+    void commit_read_pos(size_t new_read_pos) noexcept
     {
-        // Similar to commit_write, this uses a load-then-store sequence as a
-        // performance optimization, which is safe because of the single-consumer
-        // guarantee for `read_pos`.
-        //
-        // The more general (and more expensive) RMW alternative would be:
-        //   read_pos.fetch_add(num_items_read, std::memory_order_release);
-        //
-        m_consumer_data.read_pos.store(
-                m_consumer_data.read_pos.load(std::memory_order_relaxed) + num_items_read,
-                std::memory_order_release);
+        m_consumer_data.read_pos.store(new_read_pos, std::memory_order_release);
     }
 
+    // Immutable queue metadata grouped on its own read-only cache line so neither
+    // producer nor consumer writes cause false sharing with m_capacity / m_capacity_mask.
     std::span<T> m_buffer;
+    /// The total number of items the buffer can hold.
+    const size_t m_capacity;
+    /// A bitmask used for fast modulo operations (index & m_capacity_mask).
+    const size_t m_capacity_mask;
 
     // This block handles a GCC-specific warning about ABI stability.
 #if defined(__GNUC__) && !defined(__clang__)
@@ -813,10 +823,5 @@ private:
         std::atomic<size_t> read_pos = {0};
         size_t      cached_write_pos = {0};
     } m_consumer_data;
-
-    /// The total number of items the buffer can hold.
-    const size_t m_capacity;
-    /// A bitmask used for fast modulo operations (index & m_capacity_mask).
-    const size_t m_capacity_mask;
 };
 
